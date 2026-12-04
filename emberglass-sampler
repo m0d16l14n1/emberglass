@@ -14,9 +14,10 @@ A value is shown only when the machine really has it: a sensor that does not exi
 zone on this kernel, no GPU statistics, no power channel...) is left out, never shown as a dash.
 
 Sources (all read-only, all optional):
-  SoC die    thermal zone "soc-die-thermal" (macsmc hwmon die zone)
+  SoC die    thermal zone "macsmc_soc_die" (or the older "soc-die-thermal"), else the macsmc_soc_die hwmon
   CPU / GPU  macsmc_hwmon temperatures named by the device tree's apple,soc-die-keys (Tp* P cores, Te* E cores,
-             Tg* GPU), else every Tp*/Te*/Tg* key the SMC reports; the hottest of each group
+             Tg* GPU), else every Tp*/Te*/Tg* key the SMC reports, else the "CPU P-/E-cluster" and "GPU" labels;
+             the hottest of each group. A key is found by its label ("Tp00", "SoC die Tp00") or its DT node's label.
   power      SMC "Total System Power"; battery power from macsmc_battery
   GPU clock  agx_stats achieved_frequency_hz while pstate_status is valid
   CPU        cpufreq policies (fastest cluster first) and load from /proc/stat
@@ -26,6 +27,7 @@ Sources (all read-only, all optional):
 import glob
 import json
 import os
+import re
 import signal
 import time
 
@@ -63,14 +65,44 @@ def find_hwmon(name):
     return None
 
 
-def die_keys():
+def strings(path):
+    try:
+        raw = open(path, "rb").read()
+    except OSError:
+        return []
+    return [k.decode(errors="replace") for k in raw.split(b"\0") if k]
+
+
+def die_keys(hwmon):
+    """apple,soc-die-keys of the SMC hwmon's own DT node, else anywhere in the device tree."""
+    own = strings(hwmon + "/of_node/apple,soc-die-keys")
+    if own:
+        return own
     for p in glob.glob(R + "/proc/device-tree/**/apple,soc-die-keys", recursive=True):
-        try:
-            raw = open(p, "rb").read()
-        except OSError:
-            continue
-        return [k.decode(errors="replace") for k in raw.split(b"\0") if k]
+        keys = strings(p)
+        if keys:
+            return keys
     return []
+
+
+KEY = re.compile(r"^(?:SoC die )?(T[0-9A-Za-z]{3})$")
+GROUP_LABEL = (("P", re.compile(r"^CPU P-(?:cluster|core)")), ("E", re.compile(r"^CPU E-(?:cluster|core)")),
+               ("G", re.compile(r"^GPU Temp")))
+
+
+def key_inputs(hwmon, by_label):
+    """SMC key -> temp*_input: labels that are the key ("Tp00", "SoC die Tp00"), then the DT sensor nodes' labels."""
+    keys = {}
+    for lab, inp in by_label.items():
+        m = KEY.match(lab or "")
+        if m and "temp" in os.path.basename(inp):
+            keys.setdefault(m.group(1), inp)
+    for node in glob.glob(hwmon + "/of_node/temperature-*"):
+        k = (strings(node + "/apple,key-id") or [None])[0]
+        lab = (strings(node + "/label") or [None])[0]
+        if k and lab in by_label:
+            keys.setdefault(k, by_label[lab])
+    return keys
 
 
 class Sensors:
@@ -83,16 +115,27 @@ class Sensors:
             by_label = {}
             for lab in glob.glob(self.smc + "/*_label"):
                 by_label[rd(lab)] = lab[: -len("_label")] + "_input"
-            keys = [k for k in die_keys() if k in by_label] or [k for k in by_label if k and k[:2] in ("Tp", "Te", "Tg")]
+            by_key = key_inputs(self.smc, by_label)
+            keys = [k for k in die_keys(self.smc) if k in by_key] or \
+                [k for k in sorted(by_key) if k[:2] in ("Tp", "Te", "Tg")]
             for k in keys:
                 g = {"Tp": "P", "Te": "E", "Tg": "G"}.get(k[:2])
                 if g:
-                    self.groups[g].append(by_label[k])
+                    self.groups[g].append(by_key[k])
+            if not any(self.groups.values()):
+                for lab, inp in sorted(by_label.items(), key=lambda kv: kv[0] or ""):
+                    for g, pat in GROUP_LABEL:
+                        if lab and pat.match(lab):
+                            self.groups[g].append(inp)
             self.power = by_label.get("Total System Power")
         self.die = None
-        for z in glob.glob(R + "/sys/class/thermal/thermal_zone*"):
-            if rd(z + "/type") == "soc-die-thermal":
+        for z in sorted(glob.glob(R + "/sys/class/thermal/thermal_zone*")):
+            if rd(z + "/type") in ("macsmc_soc_die", "soc-die-thermal"):
                 self.die = z + "/temp"
+                break
+        if not self.die:
+            d = find_hwmon("macsmc_soc_die")
+            self.die = d + "/temp1_input" if d else None
         self.policies = []
         for p in glob.glob(R + "/sys/devices/system/cpu/cpufreq/policy*"):
             self.policies.append((num(p + "/cpuinfo_max_freq") or 0, p + "/scaling_cur_freq"))

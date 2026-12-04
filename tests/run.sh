@@ -8,14 +8,28 @@ check() { n=$1; shift; if "$@"; then pass=$((pass + 1)); echo "ok   $n"; else fa
 has() { grep -q "$2" "$T/out/$1"; }
 hasnt() { ! grep -q "$2" "$T/out/$1"; }
 
-tree() {  # $1 = full | nodie | zerodie | bare
+tree() {  # $1 = full | nodie | zerodie | bare | newnames | dtnames | labelsonly
   R=$T/root; rm -rf "$R" "$T/out"; mkdir -p "$R/proc" "$T/out"
   printf 'cpu  100 0 100 800 0 0 0 0 0 0\n' > "$R/proc/stat"
   printf 'MemTotal: 32000000 kB\nMemAvailable: 28000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n' > "$R/proc/meminfo"
   [ "$1" = bare ] && return
   h=$R/sys/class/hwmon/hwmon0; mkdir -p "$h"; echo macsmc_hwmon > "$h/name"
-  i=1; for kv in Tp01:61000 Tp02:64000 Te01:55000 Tg01:58000; do
+  case "$1" in
+    newnames) set -- "$1" "SoC die Tp01:61000" "SoC die Tp02:64000" "SoC die Te01:55000" "SoC die Tg01:58000" \
+                "CPU P-cluster Temperature 1:99000" "NAND Flash Temperature:35000" ;;
+    dtnames|labelsonly) set -- "$1" "CPU P-cluster Temperature 1:61000" "CPU P-cluster Temperature 2:64000" \
+                "CPU E-cluster Temperature 1:55000" "GPU Temperature 1:58000" "NAND Flash Temperature:99000" ;;
+    *) set -- "$1" Tp01:61000 Tp02:64000 Te01:55000 Tg01:58000 ;;
+  esac
+  mode=$1; shift; i=1; for kv in "$@"; do
     echo "${kv%%:*}" > "$h/temp${i}_label"; echo "${kv#*:}" > "$h/temp${i}_input"; i=$((i + 1)); done
+  set -- "$mode"
+  if [ "$1" = dtnames ]; then  # the SMC hwmon's DT node: sensor nodes with key and label, and the die keys
+    o=$h/of_node; mkdir -p "$o"; printf 'Tp01\0Tp02\0Te01\0Tg01\0' > "$o/apple,soc-die-keys"
+    for kl in "Tp01:CPU P-cluster Temperature 1" "Tp02:CPU P-cluster Temperature 2" "Te01:CPU E-cluster Temperature 1" \
+              "Tg01:GPU Temperature 1" "TH0x:NAND Flash Temperature"; do
+      n=$o/temperature-${kl%%:*}; mkdir -p "$n"; printf '%s\0' "${kl%%:*}" > "$n/apple,key-id"; printf '%s\0' "${kl#*:}" > "$n/label"; done
+  fi
   echo "Total System Power" > "$h/power1_label"; echo 6100000 > "$h/power1_input"
   for p in 0:4464000:3000000 4:2964000:1000000; do
     d=$R/sys/devices/system/cpu/cpufreq/policy${p%%:*}; mkdir -p "$d"; q=${p#*:}
@@ -23,6 +37,9 @@ tree() {  # $1 = full | nodie | zerodie | bare
   b=$R/sys/class/power_supply/macsmc-battery; mkdir -p "$b"; echo Battery > "$b/type"; echo 77 > "$b/capacity"
   echo 80 > "$b/charge_control_end_threshold"; echo 75 > "$b/charge_control_start_threshold"; echo Charging > "$b/status"
   case "$1" in
+    newnames) z=$R/sys/class/thermal/thermal_zone3; mkdir -p "$z"; echo macsmc_soc_die > "$z/type"; echo 52000 > "$z/temp"
+              z=$R/sys/class/thermal/thermal_zone0; mkdir -p "$z"; echo cpu-p0-thermal > "$z/type"; echo 99000 > "$z/temp" ;;
+    dtnames) d=$R/sys/class/hwmon/hwmon2; mkdir -p "$d"; echo macsmc_soc_die > "$d/name"; echo 52000 > "$d/temp1_input" ;;
     full|zerodie) z=$R/sys/class/thermal/thermal_zone0; mkdir -p "$z"; echo soc-die-thermal > "$z/type"
                   [ "$1" = full ] && echo 52000 > "$z/temp" || echo 0 > "$z/temp"
                   g=$R/sys/class/drm/card0/device; mkdir -p "$g"
@@ -47,6 +64,20 @@ check "no dashes anywhere" sh -c "! grep -q '–' '$T/out/detail.txt' '$T/out/pa
 
 tree zerodie; run
 check "die zone reading 0: treated as missing" hasnt detail.txt 'SoC'
+
+# Kernels with the shared SMC hwmon (descriptive labels, "SoC die <key>", zone macsmc_soc_die)
+tree newnames; run
+check "new names: die zone macsmc_soc_die" has detail.txt '^SoC die      52°C'
+check "new names: die keys by 'SoC die <key>' label" has detail.txt '^CPU P / E    64°C / 55°C'
+check "new names: GPU" has detail.txt '^GPU          58°C'
+tree dtnames; run
+check "DT names: die from the macsmc_soc_die hwmon" has detail.txt '^SoC die      52°C'
+check "DT names: keys through the DT sensor labels" has detail.txt '^CPU P / E    64°C / 55°C'
+check "DT names: NAND not counted" hasnt hud.txt '99°'
+tree labelsonly; run
+check "labels only: CPU from cluster labels" has detail.txt '^CPU P / E    64°C / 55°C'
+check "labels only: GPU from its label" has detail.txt '^GPU          58°C'
+check "labels only: panel = hottest CPU/GPU, NAND not counted" has panel.txt '^64°'
 
 tree bare; run
 check "no sensors at all: only RAM (and load)" sh -c "grep -q '^RAM' '$T/out/detail.txt' && ! grep -v '^RAM\|^CPU load' '$T/out/detail.txt'"

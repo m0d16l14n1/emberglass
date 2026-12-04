@@ -149,8 +149,8 @@ widgets cost the same as one, and nothing hits the SMC twice.
 
 | Value | Where it comes from |
 |---|---|
-| SoC die | thermal zone `soc-die-thermal` |
-| CPU P / E, GPU temperature | `macsmc_hwmon`: the keys the device tree lists in `apple,soc-die-keys`, else every `Tp*` (P cores), `Te*` (E cores), `Tg*` (GPU) sensor; the hottest of each group |
+| SoC die | thermal zone `macsmc_soc_die` (older kernels: `soc-die-thermal`), else the `macsmc_soc_die` hwmon |
+| CPU P / E, GPU temperature | `macsmc_hwmon`: the keys the device tree lists in `apple,soc-die-keys`, else every `Tp*` (P cores), `Te*` (E cores), `Tg*` (GPU) sensor, else the `CPU P-cluster` / `CPU E-cluster` / `GPU Temperature` labels; the hottest of each group. A key is found by its label (`Tp00` or `SoC die Tp00`) or by its device-tree sensor node's label |
 | System power | SMC `Total System Power` |
 | GPU clock | `agx_stats` `achieved_frequency_hz` while the pstate is valid, else "idle" |
 | CPU clock, load | cpufreq policies (fastest cluster first), `/proc/stat` |
