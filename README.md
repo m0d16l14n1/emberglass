@@ -119,23 +119,25 @@ Every output is a plain file, updated once a second; read it from anything that 
 
 ### Windows (ARM64)
 
-`win/emberglass-win.c` provides a standalone Windows ARM64 transparent click-through HUD overlay,
-system tray icon, and CLI monitor reading `AppleSmcSensors`, `AppleCpuFreqPep`, `AppleAopSensors`,
+`win/emberglass-win.c` provides a standalone Windows ARM64 transparent click-through HUD overlay with an
+icon next to the clock (no terminal window), and a CLI monitor, reading `AppleSmcSensors`, `AppleCpuFreqPep`, `AppleAopSensors`,
 and real-time DXGI/DxgKrnl ETW present events (FPS, frametime ms, 1% low, frametime sparkline).
 
 Build with LLVM-MinGW (`aarch64-w64-mingw32-gcc`):
 
 ```sh
-make -C win                             # produces win/emberglass-win.exe
+make -C win                             # produces win/emberglass-win.exe and win/emberglass-cli.exe
 ```
 
 Usage on Windows:
 
 ```powershell
 .\emberglass-win.exe                    # HUD overlay + tray icon (run elevated for ETW FPS)
-.\emberglass-win.exe --cli              # print all SMC / PEP / AOP / OS sensors once
-.\emberglass-win.exe --json             # JSON sensor snapshot
-.\emberglass-win.exe --watch 1000       # live console monitor
+.\emberglass-win.exe --no-tray          # the overlay without its icon
+.\emberglass-win.exe --quit             # stop it
+.\emberglass-cli.exe                    # print all SMC / PEP / AOP / OS sensors once
+.\emberglass-cli.exe --json             # JSON sensor snapshot
+.\emberglass-cli.exe --watch 1000       # live console monitor
 ```
 
 Hotkeys: `Shift+F12` toggle HUD, `Shift+F11` cycle corner, `Shift+F10` compact/full sensors.

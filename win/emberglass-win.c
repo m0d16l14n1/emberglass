@@ -16,10 +16,10 @@
  *   Shift+F11 : cycle screen corner (TL -> TR -> BR -> BL)
  *   Shift+F10 : toggle compact / full sensors mode
  *
- * CLI modes:
- *   emberglass-win.exe --cli        : print full sensor report and exit
- *   emberglass-win.exe --json       : print JSON snapshot and exit
- *   emberglass-win.exe --watch [ms] : live console monitor
+ * Built twice from this file:
+ *   emberglass-win.exe : the overlay, a windowed program that never opens a terminal
+ *   emberglass-cli.exe : the same for a terminal (--cli is its default), with
+ *                        --cli, --json and --watch [ms]
  */
 
 #define _WIN32_WINNT 0x0A00
@@ -37,6 +37,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+
+#include "resource.h"
 
 /* ========================================================================= */
 /* Driver IOCTL ABIs (matching Glass/drivers/Apple*Ioctl.h)                  */
@@ -782,6 +784,7 @@ static void print_json(const EG_SAMPLE *s)
 #define EG_HUD_CLASS    "EmberglassHudOverlay"
 #define EG_TIMER_POLL   1
 #define EG_WM_TRAY      (WM_APP + 1)
+#define EG_WM_SHOW      (WM_APP + 2) /* a second start: show the overlay of the first one */
 #define EG_HK_TOGGLE    101
 #define EG_HK_CORNER    102
 #define EG_HK_MODE      103
@@ -800,6 +803,8 @@ static bool            g_compact = false;
 static int             g_corner = 0; /* 0=TL, 1=TR, 2=BR, 3=BL */
 static bool            g_use_etw = true;
 static NOTIFYICONDATAA g_nid;
+static bool            g_tray = true;
+static UINT            g_msg_taskbar = 0;
 
 static COLORREF temp_color(double deg_c)
 {
@@ -1050,7 +1055,18 @@ static void show_tray_menu(HWND hwnd)
 
 static LRESULT CALLBACK hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == g_msg_taskbar && msg != 0) { /* Explorer was started (again) */
+        if (g_tray)
+            Shell_NotifyIconA(NIM_ADD, &g_nid);
+        return 0;
+    }
+
     switch (msg) {
+    case EG_WM_SHOW:
+        g_visible = true;
+        position_hud();
+        return 0;
+
     case WM_TIMER:
         if (wp == EG_TIMER_POLL) {
             poll_sample(&g_sample, g_use_etw);
@@ -1060,8 +1076,10 @@ static LRESULT CALLBACK hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                          g_sample.smc.Temps[0].MilliCelsius / 1000.0,
                          g_sample.smc.Elecs[0].Valid ? g_sample.smc.Elecs[0].MilliUnits / 1000.0 : 0.0,
                          g_sample.fps);
-                Shell_NotifyIconA(NIM_MODIFY, &g_nid);
             }
+            /* MODIFY fails when there is no icon yet: the taskbar can be too busy right after logging in. */
+            if (g_tray && !Shell_NotifyIconA(NIM_MODIFY, &g_nid))
+                Shell_NotifyIconA(NIM_ADD, &g_nid);
             if (g_visible)
                 InvalidateRect(hwnd, NULL, FALSE);
         }
@@ -1110,21 +1128,74 @@ static LRESULT CALLBACK hud_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcA(hwnd, msg, wp, lp);
 }
 
+/* ========================================================================= */
+/* Start                                                                     */
+/* ========================================================================= */
+
+static bool std_usable(DWORD which)
+{
+    HANDLE h = GetStdHandle(which);
+    return h != NULL && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
+}
+
+/* The windowed program has no terminal: print to a redirected output, else to the terminal it was
+ * started from. Only for the modes that print, because a program that joins a terminal ends with it. */
+static bool open_output(void)
+{
+    if (std_usable(STD_OUTPUT_HANDLE))
+        return true;
+    return AttachConsole(ATTACH_PARENT_PROCESS) && freopen("CONOUT$", "w", stdout) != NULL;
+}
+
 static void print_usage(void)
 {
-    printf("Usage: emberglass-win.exe [options]\n"
-           "  --cli            Print all SMC/PEP/AOP/OS sensors once and exit\n"
-           "  --json           Print JSON sensor snapshot once and exit\n"
-           "  --watch [ms]     Live console monitor (default 1000 ms)\n"
-           "  --compact        Start HUD in compact mode\n"
-           "  --corner <pos>   HUD corner: tl, tr, br, bl\n"
-           "  --no-etw         Disable ETW FPS counter\n"
-           "  --help           Show this help\n");
+    static const char text[] =
+        "Usage: emberglass-win.exe [options]    the overlay (no terminal window)\n"
+        "       emberglass-cli.exe [options]    for a terminal; --cli is its default\n"
+        "\n"
+        "  --cli            Print all SMC/PEP/AOP/OS sensors once and exit\n"
+        "  --json           Print JSON sensor snapshot once and exit\n"
+        "  --watch [ms]     Live console monitor (default 1000 ms)\n"
+        "  --compact        Start HUD in compact mode\n"
+        "  --corner <pos>   HUD corner: tl, tr, br, bl\n"
+        "  --no-etw         Disable ETW FPS counter\n"
+        "  --no-tray        No icon next to the clock (Shift+F12 hides the HUD, --quit ends it)\n"
+        "  --quit           Stop the running overlay\n"
+        "  --help           Show this help\n";
+
+    if (open_output())
+        fputs(text, stdout);
+    else
+        MessageBoxA(NULL, text, "Emberglass", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+}
+
+static int quit_running(void)
+{
+    HWND w;
+
+    while ((w = FindWindowA(EG_HUD_CLASS, NULL)) != NULL) {
+        DWORD pid = 0, rc = WAIT_FAILED;
+        HANDLE proc;
+
+        GetWindowThreadProcessId(w, &pid);
+        proc = OpenProcess(SYNCHRONIZE, FALSE, pid);
+        if (PostMessageA(w, WM_CLOSE, 0, 0) && proc != NULL)
+            rc = WaitForSingleObject(proc, 5000);
+        if (proc != NULL)
+            CloseHandle(proc);
+        if (rc != WAIT_OBJECT_0)
+            return 1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv)
 {
+#ifdef EG_CONSOLE
+    bool cli_mode = true;
+#else
     bool cli_mode = false;
+#endif
     bool json_mode = false;
     bool watch_mode = false;
     DWORD watch_ms = 1000;
@@ -1144,6 +1215,10 @@ int main(int argc, char **argv)
             g_compact = true;
         } else if (strcmp(argv[i], "--no-etw") == 0) {
             g_use_etw = false;
+        } else if (strcmp(argv[i], "--no-tray") == 0) {
+            g_tray = false;
+        } else if (strcmp(argv[i], "--quit") == 0) {
+            return quit_running();
         } else if (strcmp(argv[i], "--corner") == 0 && i + 1 < argc) {
             const char *c = argv[++i];
             if (strcmp(c, "tr") == 0) g_corner = 1;
@@ -1156,7 +1231,10 @@ int main(int argc, char **argv)
         }
     }
 
-    if (cli_mode || json_mode) {
+    if ((cli_mode || json_mode || watch_mode) && !open_output())
+        return 1;
+
+    if ((cli_mode || json_mode) && !watch_mode) {
         EG_SAMPLE s;
         poll_sample(&s, false);
         Sleep(150);
@@ -1177,7 +1255,16 @@ int main(int argc, char **argv)
         }
     }
 
-    /* GUI Overlay HUD mode */
+    /* GUI Overlay HUD mode: one is enough */
+    HANDLE mutex = CreateMutexA(NULL, TRUE, "Local\\EmberglassOverlay");
+    if (mutex != NULL && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND w = FindWindowA(EG_HUD_CLASS, NULL);
+        if (w != NULL)
+            PostMessageA(w, EG_WM_SHOW, 0, 0);
+        CloseHandle(mutex);
+        return 0;
+    }
+
     if (g_use_etw)
         fps_start();
 
@@ -1188,6 +1275,8 @@ int main(int argc, char **argv)
     wc.hInstance = hinst;
     wc.lpszClassName = EG_HUD_CLASS;
     wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+    wc.hIcon = LoadIconA(hinst, MAKEINTRESOURCEA(IDI_APP));
+    g_msg_taskbar = RegisterWindowMessageA("TaskbarCreated");
     if (!RegisterClassA(&wc))
         return 1;
 
@@ -1216,9 +1305,13 @@ int main(int argc, char **argv)
     g_nid.uID = 1;
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     g_nid.uCallbackMessage = EG_WM_TRAY;
-    g_nid.hIcon = LoadIconA(NULL, IDI_APPLICATION);
+    /* Twice the nominal size: the program is not DPI aware, the taskbar may be. */
+    g_nid.hIcon = (HICON)LoadImageA(hinst, MAKEINTRESOURCEA(IDI_APP), IMAGE_ICON,
+                                    2 * GetSystemMetrics(SM_CXSMICON),
+                                    2 * GetSystemMetrics(SM_CYSMICON), 0);
     snprintf(g_nid.szTip, sizeof(g_nid.szTip), "Emberglass HUD");
-    Shell_NotifyIconA(NIM_ADD, &g_nid);
+    if (g_tray)
+        Shell_NotifyIconA(NIM_ADD, &g_nid);
 
     RegisterHotKey(g_hwnd, EG_HK_TOGGLE, MOD_SHIFT, VK_F12);
     RegisterHotKey(g_hwnd, EG_HK_CORNER, MOD_SHIFT, VK_F11);
@@ -1238,7 +1331,9 @@ int main(int argc, char **argv)
     UnregisterHotKey(g_hwnd, EG_HK_TOGGLE);
     UnregisterHotKey(g_hwnd, EG_HK_CORNER);
     UnregisterHotKey(g_hwnd, EG_HK_MODE);
-    Shell_NotifyIconA(NIM_DELETE, &g_nid);
+    if (g_tray)
+        Shell_NotifyIconA(NIM_DELETE, &g_nid);
+    if (g_nid.hIcon)  DestroyIcon(g_nid.hIcon);
     if (g_font_title) DeleteObject(g_font_title);
     if (g_font_body)  DeleteObject(g_font_body);
     if (g_font_small) DeleteObject(g_font_small);
